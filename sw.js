@@ -1,4 +1,4 @@
-const CACHE_NAME = "ap2-tracker-v3.1.5-rev3"; // rev: exam-dates-2027
+const CACHE_NAME = "ap2-tracker-v3.1.5-rev4"; // rev: fix-sql-transactions
 const ASSETS = [
 	"index.html",
 	"glossar.html",
@@ -20,7 +20,7 @@ const ASSETS = [
 	"assets/js/questions.js?v=3.1.5.1",
 	"assets/js/app.js?v=3.1.5.2",
 	"assets/js/subnet.js?v=3.1.5",
-	"assets/js/sql.js?v=3.1.5",
+	"assets/js/sql.js?v=3.1.5.1",
 	"assets/js/pseudocode.js?v=3.1.5",
 	"assets/fonts/Inter-Regular.woff2",
 	"assets/fonts/Inter-SemiBold.woff2",

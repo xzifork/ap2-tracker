@@ -170,18 +170,28 @@
 	/* ===========================================================
 	 *  Lexer
 	 * =========================================================== */
+	// Entfernt "-- ..." bis Zeilenende, aber nicht innerhalb von Strings
 	function stripLineComments(q) {
-		return q.replace(/--[^\n]*/g, "");
+		return q.replace(/('[^']*'|"[^"]*")|--[^\n]*/g, (_m, str) => str || "");
 	}
-	function tokenize(q) {
+	// arith: Rechenzeichen + - / als Token liefern (für SET)
+	function tokenize(q, arith = false) {
 		const norm = stripLineComments(q).trim();
 		if (!norm) return [];
 		const re =
-			/\s*([(),*;]|<>|!=|<=|>=|=|<|>|'[^']*'|"[^"]*"|[A-Za-z_ÄÖÜäöüß][A-Za-z0-9_ÄÖÜäöüß]*\.[A-Za-z_ÄÖÜäöüß][A-Za-z0-9_ÄÖÜäöüß]*|[A-Za-z_ÄÖÜäöüß][A-Za-z0-9_ÄÖÜäöüß]*|-?\d+(?:\.\d+)?)/g;
+			/\s*([(),*;]|<>|!=|<=|>=|=|<|>|'[^']*'|"[^"]*"|[A-Za-z_ÄÖÜäöüß][A-Za-z0-9_ÄÖÜäöüß]*\.[A-Za-z_ÄÖÜäöüß][A-Za-z0-9_ÄÖÜäöüß]*|[A-Za-z_ÄÖÜäöüß][A-Za-z0-9_ÄÖÜäöüß]*|-?\d+(?:\.\d+)?|[+\-/])/g;
 		const out = [];
 		let m;
-		while ((m = re.exec(norm)) !== null) out.push(m[1]);
+		while ((m = re.exec(norm)) !== null) {
+			if (arith || !/^[+\-/]$/.test(m[1])) out.push(m[1]);
+		}
 		return out;
+	}
+	// Trennt an ';', aber nicht innerhalb von Strings
+	function splitStatements(q) {
+		const parts =
+			stripLineComments(q).match(/(?:'[^']*'|"[^"]*"|[^;])+/g) || [];
+		return parts.map((p) => p.trim()).filter(Boolean);
 	}
 	function isAgg(name) {
 		const u = name.toUpperCase();
@@ -1182,7 +1192,7 @@
 	}
 
 	function runUpdate(q) {
-		const tokens = tokenize(q);
+		const tokens = tokenize(q, true);
 		if (tokens[0].toUpperCase() !== "UPDATE")
 			return { error: "Erwartete UPDATE" };
 		const name = tokens[1];
@@ -1190,39 +1200,61 @@
 		let i = 2;
 		if (tokens[i].toUpperCase() !== "SET") return { error: "SET erwartet" };
 		i++;
-		const sets = {};
+		const sets = []; // {col, expr}
 		while (i < tokens.length && tokens[i].toUpperCase() !== "WHERE") {
-			const col = tokens[i],
-				op = tokens[i + 1],
-				val = tokens[i + 2];
-			i += 3;
-			if (tokens[i] === ",") i++;
-			sets[col] =
-				op === "="
-					? toNum(val) != null && /^-?\d+(\.\d+)?$/.test(val)
-						? toNum(val)
-						: unquote(val)
-					: val;
-		}
-		let affected = 0;
-		for (const row of db[name].rows) {
-			let match = true;
-			if (tokens[i] && tokens[i].toUpperCase() === "WHERE") {
+			const col = tokens[i];
+			i++;
+			if (tokens[i] !== "=") return { error: "Erwartete = in SET" };
+			i++;
+			const start = i;
+			while (
+				i < tokens.length &&
+				tokens[i] !== "," &&
+				tokens[i].toUpperCase() !== "WHERE"
+			)
 				i++;
-				const start = i;
-				while (i < tokens.length && tokens[i] !== ";") i++;
-				match = evalWhereExpr(tokens.slice(start, i), row);
-			}
-			if (match) {
-				Object.assign(row, sets);
-				affected++;
-			}
+			const expr = tokens.slice(start, i);
+			// "Gehalt -100": Lexer liefert -100 als eine Zahl
+			if (expr.length === 2 && /^-\d/.test(expr[1])) expr.splice(1, 0, "+");
+			if (
+				expr.length !== 1 &&
+				!(expr.length === 3 && /^[+\-*/]$/.test(expr[1]))
+			)
+				return { error: `Ungültiger Ausdruck in SET: '${expr.join(" ")}'` };
+			sets.push({ col, expr });
+			if (tokens[i] === ",") i++;
+		}
+		let rows = db[name].rows;
+		if (tokens[i] && tokens[i].toUpperCase() === "WHERE") {
+			const whereTokens = tokens.slice(i + 1);
+			rows = rows.filter((row) => evalWhereExpr(whereTokens, row));
+		}
+		for (const row of rows) {
+			const change = {};
+			for (const { col, expr } of sets) change[col] = evalSetExpr(expr, row);
+			Object.assign(row, change);
 		}
 		return {
 			type: "dml",
-			message: `${affected} Zeile(n) aktualisiert.`,
-			rows: affected,
+			message: `${rows.length} Zeile(n) aktualisiert.`,
+			rows: rows.length,
 		};
+	}
+
+	// Wert rechts vom = in SET: Literal, Spalte oder eine Rechnung (a + b)
+	function evalSetExpr([left, op, right], row) {
+		function value(t) {
+			if (/^-?\d+(\.\d+)?$/.test(t)) return toNum(t);
+			return row[t] !== undefined ? row[t] : unquote(t);
+		}
+		if (!op) return value(left);
+		const a = toNum(value(left)),
+			b = toNum(value(right));
+		if (a == null || b == null) return null;
+		if (op === "+") return a + b;
+		if (op === "-") return a - b;
+		if (op === "*") return a * b;
+		return b === 0 ? null : a / b;
 	}
 
 	function runDelete(q) {
@@ -1256,25 +1288,58 @@
 	/* ===========================================================
 	 *  Transaktionen (beginnen via execute-Befehl)
 	 * =========================================================== */
+	// before/after: Stand vor BEGIN und am Ende der Transaktion (für verify)
 	function commitTx() {
+		const before = txBackup;
 		txBackup = null;
-		return { type: "tx", message: "Transaktion committed." };
+		return {
+			type: "tx",
+			action: "COMMIT",
+			message: "Transaktion committed.",
+			before,
+			after: clone(db),
+		};
 	}
 	function rollbackTx() {
+		const before = txBackup,
+			after = db;
 		if (txBackup) db = txBackup;
 		txBackup = null;
-		return { type: "tx", message: "Transaktion zurückgerollt." };
+		return {
+			type: "tx",
+			action: "ROLLBACK",
+			message: "Transaktion zurückgerollt.",
+			before,
+			after,
+		};
 	}
 	function beginTx() {
 		txBackup = clone(db);
-		return { type: "tx", message: "Transaktion gestartet." };
+		return {
+			type: "tx",
+			action: "BEGIN",
+			message: "Transaktion gestartet.",
+		};
 	}
 
 	/* ===========================================================
 	 *  Public API
 	 * =========================================================== */
+	// Führt alle Anweisungen der Reihe nach aus, bis zum ersten Fehler.
+	// Liefert ein Ergebnis pro Anweisung.
+	function executeAll(q) {
+		const results = [];
+		for (const stmt of splitStatements(q || "")) {
+			const res = executeStatement(stmt);
+			results.push(res);
+			if (res.error) break;
+		}
+		return results.length ? results : [{ error: "Leere Abfrage" }];
+	}
 	function execute(q) {
-		if (!q || !q.trim()) return { error: "Leere Abfrage" };
+		return executeAll(q).pop();
+	}
+	function executeStatement(q) {
 		const upper = q.trim().toUpperCase();
 		if (upper === "COMMIT") return commitTx();
 		if (upper === "ROLLBACK") return rollbackTx();
@@ -1311,6 +1376,19 @@
 	/* ===========================================================
 	 *  Tasks (Stufe 1 → 3)
 	 * =========================================================== */
+	// Hat die Transaktion genau die IT-Gehälter um `amount` erhöht?
+	// Vergleicht mit der Musterlösung auf dem Stand vor BEGIN.
+	function raisedItSalaries(r, amount) {
+		if (!r.before) return false;
+		const current = db;
+		db = clone(r.before);
+		runUpdate(
+			`UPDATE Mitarbeiter SET Gehalt = Gehalt + ${amount} WHERE Abteilung = 'IT'`,
+		);
+		const expected = db;
+		db = current;
+		return JSON.stringify(r.after) === JSON.stringify(expected);
+	}
 	const TASKS = [
 		// ---------- Stufe 1 ----------
 		{
@@ -1446,16 +1524,7 @@
 			hint: "BEGIN; UPDATE Mitarbeiter SET Gehalt = Gehalt + 100 WHERE Abteilung = 'IT'; COMMIT;",
 			solution:
 				"BEGIN;UPDATE Mitarbeiter SET Gehalt = Gehalt + 100 WHERE Abteilung = 'IT';COMMIT;",
-			// Mehrteilige Eingabe: nimm jede Zeile, führe jede aus
-			verify: (_res, runner) => {
-				const queries = [
-					"BEGIN",
-					"UPDATE Mitarbeiter SET Gehalt = Gehalt + 100 WHERE Abteilung = 'IT'",
-					"COMMIT",
-				];
-				const out = queries.map((q) => runner(q));
-				return out.every((r) => !r.error);
-			},
+			verify: (r) => r.action === "COMMIT" && raisedItSalaries(r, 100),
 		},
 		{
 			id: 12,
@@ -1466,15 +1535,7 @@
 			hint: "BEGIN; UPDATE Mitarbeiter SET Gehalt = Gehalt + 1000 WHERE Abteilung = 'IT'; ROLLBACK;",
 			solution:
 				"BEGIN;UPDATE Mitarbeiter SET Gehalt = Gehalt + 1000 WHERE Abteilung = 'IT';ROLLBACK;",
-			verify: (_res, runner) => {
-				const queries = [
-					"BEGIN",
-					"UPDATE Mitarbeiter SET Gehalt = Gehalt + 1000 WHERE Abteilung = 'IT'",
-					"ROLLBACK",
-				];
-				const out = queries.map((q) => runner(q));
-				return out.every((r) => !r.error);
-			},
+			verify: (r) => r.action === "ROLLBACK" && raisedItSalaries(r, 1000),
 		},
 		{
 			id: 13,
@@ -1807,21 +1868,34 @@
 		setNextPulse(false);
 	}
 	function normalize(q) {
-		return q.replace(/\s+/g, " ").trim().replace(/;$/, "").trim();
+		return stripLineComments(q)
+			.replace(/\s+/g, " ")
+			.trim()
+			.replace(/;$/, "")
+			.trim();
+	}
+	// Bewertet wird die letzte Anweisung, die etwas geändert hat, sonst die
+	// letzte Abfrage. Ein SELECT zur Kontrolle danach stört also nicht.
+	function gradedResult(results) {
+		const changing = results.filter(
+			(r) => r.type === "dml" || r.type === "ddl" || r.before,
+		);
+		return (changing.length ? changing : results).slice(-1)[0];
 	}
 	function checkAnswer() {
 		const userQ = normalize(document.getElementById("editor").value);
 		if (!userQ) return;
 		const t = TASKS[currentTaskIdx];
-		let res;
+		let results;
 		try {
-			res = execute(userQ);
+			results = executeAll(userQ);
 		} catch (e) {
-			res = { error: e.message };
+			results = [{ error: e.message }];
 		}
+		const res = results[results.length - 1];
 		renderResult(res);
 		const fb = document.getElementById("feedback");
-		const ok = !res.error && t.verify(res, execute);
+		const ok = !res.error && t.verify(gradedResult(results));
 		if (ok) {
 			setXp(xp + 10);
 			setStreak(streak + 1);
@@ -1911,17 +1985,8 @@
 			reset();
 			let ok = true;
 			try {
-				if (t.id === 11 || t.id === 12) {
-					const queries = [
-						"BEGIN",
-						"UPDATE Mitarbeiter SET Gehalt = Gehalt + 100 WHERE Abteilung = 'IT'",
-						"COMMIT",
-					];
-					ok = queries.every((q) => !execute(q).error);
-				} else {
-					const res = execute(t.solution);
-					ok = !res.error && t.verify(res, execute);
-				}
+				const res = execute(t.solution);
+				ok = !res.error && t.verify(res);
 			} catch (e) {
 				ok = false;
 			}
